@@ -67,10 +67,18 @@ class NeuralEngine:
     def __init__(self):
         self.int_to_char = {i + 1: char for i, char in enumerate(ALPHABET)}
         self.int_to_char[0] = ""  # CTC Blank token
-        
+        self.transform = transforms.Compose(
+            [
+                transforms.ToPILImage(),
+                transforms.Grayscale(),
+                transforms.Resize((IMG_HEIGHT, IMG_WIDTH)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.5], std=[0.5]),
+            ]
+        )
+
         model_to_load = CRNN(23).eval()
 
-        # 2. Готовим его к квантизации точно так же, как при сохранении
         qconfig_mapping = QConfigMapping().set_global(
             torch.ao.quantization.get_default_qconfig("fbgemm")
         )
@@ -86,8 +94,8 @@ class NeuralEngine:
 
         self.model = model_quantized
 
-    def show(self, x) -> str:
-        return self.decode(self.model(x))
+    def show(self, img) -> str:
+        return self.decode(self.model(self.transform(img).unsqueeze(0)))
 
     def decode(self, preds: torch.Tensor) -> str:
         preds = preds.permute(1, 0, 2).argmax(dim=2)[0]
@@ -100,9 +108,10 @@ class NeuralEngine:
             last_char_idx = char_idx
         return "".join(decoded_seq)
 
+
 class ImageReader:
-    def __init__(self, img_src):
-        self.img_src = img_src
+    def __init__(self, engine: NeuralEngine):
+        self.engine = engine
         self.cap = picamera2.Picamera2()
         self.cap.start()
         if not self.cap.is_open:
@@ -126,6 +135,7 @@ class ImageReader:
         contours, _ = cv2.findContours(
             edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
         )
+        
         matched_contours = [
             c.astype(int)
             for c in contours
@@ -136,88 +146,18 @@ class ImageReader:
                 == 4
             )(c)
         ]
-        big_contour = max(matched_contours, key=cv2.contourArea, default=[])
-        contoured = cv2.drawContours(grayscaled, big_contour, -1, (0, 255, 0), 2)
+        contoured = grayscaled
+        big_contour = max(matched_contours, key=cv2.contourArea, default=np.array([]))
+        if big_contour.any():
+            x, y, w, h = cv2.boundingRect(big_contour)  # type: ignore
+            roi = img[y : y + h, x : x + w]
+            print(self.engine.show(roi))
+            contoured = cv2.drawContours(grayscaled, big_contour, -1, (0, 255, 0), 2)  # type: ignore
 
         cv2.imshow("frame", contoured)
 
 
-# class NeuralEngine:
-#     def __init__(self):
-#         self.model = CRNN(23)
-#         self.model.load_state_dict(torch.load('crnn_ocr_model_best.pth'))
-#         self.model.eval()
-
-#     def res(self, img) -> str:
-#         return self.model(img)
-
-# class ImageReader:
-#     def __init__(self, img_src):
-#         self.img_src = img_src
-#         self.cap = picamera2.Picamera2()
-#         self.cap.start()
-#         if not self.cap.is_open:
-#             print("God, why")
-#             exit()
-#     def show(self):
-#         while self.cap.is_open:
-#             frame = self.cap.capture_array()
-#             frame = cv2.resize(frame, (600, 400))
-#             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-#             self.process(frame)
-#             if cv2.waitKey(1) == ord('q'):
-#                 return
-#         return
-
-#     def process(self, img):
-#         grayscaled = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-#         grayscaled = cv2.GaussianBlur(grayscaled, (5, 5), 0)
-#         edged = cv2.Canny(grayscaled, 150, 200)
-#         contours, _ = cv2.findContours(
-#             edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-#         matched_contours = [c.astype(int) for c in contours if (lambda contour: len(
-#             cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)) == 4)(c)]
-#         big_contour = max(matched_contours, key=cv2.contourArea, default=[])
-
-#         contoured = cv2.drawContours(
-#             grayscaled, big_contour, -1, (0, 255, 0), 2)
-
-#         cv2.imshow('frame',contoured)
-
-#     def __del__(self):
-#         self.cap.release()
-#         cv2.destroyAllWindows()
-
-
-# reader = ImageReader("")
-# reader.show()
-
-# def preprocessImg(img) -> np.ndarray:
-#     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-#     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-#     _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-#     contours, _ = cv2.findContours(thresh.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-#     if not contours: return img
-#     contours = sorted(contours, key=cv2.contourArea, reverse=True)
-#     for contour in contours:
-#      peri = cv2.arcLength(contour, True)
-#      approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
-#      if len(approx) == 4:
-#         return self._four_point_transform(img, approx.reshape(4, 2))
-#     return img
-
 torch.set_default_device("cpu")
 model = NeuralEngine()
-
-transform = transforms.Compose(
-    [
-        transforms.ToPILImage(),
-        transforms.Grayscale(),
-        transforms.Resize((IMG_HEIGHT, IMG_WIDTH)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5], std=[0.5]),
-    ]
-)
-
-a = cv2.imread("static/3.jpg")
-print(model.show(transform(cv2.imread("static/3.jpg")).unsqueeze(0)))  # type: ignore
+reader = ImageReader(model)
+reader.show()
