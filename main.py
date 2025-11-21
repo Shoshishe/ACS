@@ -5,6 +5,12 @@ import picamera2
 import torch
 import torch.nn as nn
 from torchvision import transforms
+import torch.ao.quantization.quantize_fx as quantize_fx
+from torch.ao.quantization import QConfigMapping
+
+IMG_HEIGHT = 32
+IMG_WIDTH = 128
+ALPHABET: str = "0123456789ABCEHIKMOPTX"
 
 
 class CRNN(nn.Module):
@@ -59,16 +65,40 @@ class CRNN(nn.Module):
 
 class NeuralEngine:
     def __init__(self):
-        self.model = CRNN(23)
+        self.int_to_char = {i + 1: char for i, char in enumerate(ALPHABET)}
+        self.int_to_char[0] = ""  # CTC Blank token
+        
+        model_to_load = CRNN(23).eval()
 
-        self.model.load_state_dict(
-            torch.load("crnn_ocr_model_int8_fx.pth", map_location=torch.device("cpu"))
+        # 2. Готовим его к квантизации точно так же, как при сохранении
+        qconfig_mapping = QConfigMapping().set_global(
+            torch.ao.quantization.get_default_qconfig("fbgemm")
         )
-        self.model.eval()
+        example_inputs = (torch.randn(1, 1, IMG_HEIGHT, IMG_WIDTH),)
+        model_prepared = quantize_fx.prepare_fx(
+            model_to_load, qconfig_mapping, example_inputs
+        )
+        model_quantized = quantize_fx.convert_fx(model_prepared)
 
-    def show(self, x):
-        res = self.model(x)
+        model_quantized.load_state_dict(
+            torch.load("crnn_ocr_model_int8_fx.pth", map_location="cpu")
+        )
 
+        self.model = model_quantized
+
+    def show(self, x) -> str:
+        return self.decode(self.model(x))
+
+    def decode(self, preds: torch.Tensor) -> str:
+        preds = preds.permute(1, 0, 2).argmax(dim=2)[0]
+        decoded_seq = []
+        last_char_idx = 0
+        for char_idx in preds:
+            char_idx = char_idx.item()
+            if char_idx != 0 and char_idx != last_char_idx:
+                decoded_seq.append(self.int_to_char.get(char_idx, ""))  # type: ignore
+            last_char_idx = char_idx
+        return "".join(decoded_seq)
 
 class ImageReader:
     def __init__(self, img_src):
@@ -110,6 +140,7 @@ class ImageReader:
         contoured = cv2.drawContours(grayscaled, big_contour, -1, (0, 255, 0), 2)
 
         cv2.imshow("frame", contoured)
+
 
 # class NeuralEngine:
 #     def __init__(self):
@@ -176,8 +207,6 @@ class ImageReader:
 #     return img
 
 torch.set_default_device("cpu")
-IMG_HEIGHT = 32
-IMG_WIDTH = 128
 model = NeuralEngine()
 
 transform = transforms.Compose(
@@ -191,4 +220,4 @@ transform = transforms.Compose(
 )
 
 a = cv2.imread("static/3.jpg")
-model.show(transform(cv2.imread("static/3.jpg")).unsqueeze(0)) # type: ignore
+print(model.show(transform(cv2.imread("static/3.jpg")).unsqueeze(0)))  # type: ignore
