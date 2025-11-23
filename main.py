@@ -1,3 +1,4 @@
+from typing import Tuple
 import cv2
 import numpy as np
 import random
@@ -7,10 +8,28 @@ import torch.nn as nn
 from torchvision import transforms
 import torch.ao.quantization.quantize_fx as quantize_fx
 from torch.ao.quantization import QConfigMapping
+import torch.nn.functional as f
+import re
 
 IMG_HEIGHT = 32
 IMG_WIDTH = 128
 ALPHABET: str = "0123456789ABCEHIKMOPTX"
+
+regexTypes = [
+    ("Old car plate", re.compile(r"\d{4}[a-zA-Z]{2}\d")),
+    ("Modern car plate", re.compile(r"[a-zA-Z]\d{3}[a-zA-Z]{2}\d")),
+    ("Electro car plate", re.compile(r"[a-zA-Z]{3}\d{4}")),
+    ("Truck plate", re.compile(r"[a-zA-Z]{2}\d{5}")),
+    ("Electro truck plate",re.compile(r"[a-zA-Z]{3}\d{4}")),
+    ("Trailer number plates", re.compile(r"[a-zA-Z]\d{4}[a-zA-z]\d")),
+]
+
+
+def recognizeType(predicted: str) -> str:
+    for regex in regexTypes:
+        if re.search(regex[1], predicted):
+            return regex[0]
+    return "Not recognized type"
 
 
 class CRNN(nn.Module):
@@ -95,18 +114,36 @@ class NeuralEngine:
         self.model = model_quantized
 
     def show(self, img) -> str:
-        return self.decode(self.model(self.transform(img).unsqueeze(0)))
+        return self.decode(self.model(self.transform(img).unsqueeze(0)))  # type: ignore
 
-    def decode(self, preds: torch.Tensor) -> str:
-        preds = preds.permute(1, 0, 2).argmax(dim=2)[0]
+    def decode(self, preds: torch.Tensor) -> tuple:
+        probs = f.softmax(preds, dim=2)
+        max_probs, max_inds = torch.max(probs, dim=2)
+
+        max_inds = max_inds.permute(1, 0)[0]
+        max_probs = max_probs.permute(1, 0)[0]
         decoded_seq = []
+        confidences = []
         last_char_idx = 0
-        for char_idx in preds:
+
+        for i, char_idx in enumerate(max_inds):
             char_idx = char_idx.item()
+
             if char_idx != 0 and char_idx != last_char_idx:
                 decoded_seq.append(self.int_to_char.get(char_idx, ""))  # type: ignore
+
+                confidences.append(max_probs[i].item())
+
             last_char_idx = char_idx
-        return "".join(decoded_seq)
+
+        final_text = "".join(decoded_seq)
+
+        if confidences:
+            avg_confidence = sum(confidences) / len(confidences)
+        else:
+            avg_confidence = 0.0
+        print(avg_confidence)
+        return final_text  # type: ignore
 
 
 class ImageReader:
@@ -130,34 +167,46 @@ class ImageReader:
 
     def process(self, img):
         grayscaled = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        grayscaled = cv2.GaussianBlur(grayscaled, (5, 5), 0)
-        edged = cv2.Canny(grayscaled, 150, 200)
+        grayscaled = cv2.bilateralFilter(grayscaled, 11, 11, 17)
+        edged = cv2.Canny(grayscaled, 20, 200)
         contours, _ = cv2.findContours(
-            edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
+            edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
         )
-        
-        matched_contours = [
-            c.astype(int)
-            for c in contours
-            if (
-                lambda contour: len(
-                    cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
-                )
-                == 4
-            )(c)
-        ]
-        contoured = grayscaled
+        matched_contours = []
+
+        for c in contours:
+            peri = cv2.arcLength(c, True)
+            approx = cv2.approxPolyDP(c, 0.02 * peri, True)
+            if len(approx) == 4:
+                x, y, w, h = cv2.boundingRect(approx)
+                aspect_ratio = w / h
+                if 4 <= aspect_ratio <= 6 and w > 50 and h > 10:
+                    matched_contours.append(c)
+
+        roi = grayscaled
+        contoured = img
         big_contour = max(matched_contours, key=cv2.contourArea, default=np.array([]))
         if big_contour.any():
             x, y, w, h = cv2.boundingRect(big_contour)  # type: ignore
             roi = img[y : y + h, x : x + w]
-            print(self.engine.show(roi))
-            contoured = cv2.drawContours(grayscaled, big_contour, -1, (0, 255, 0), 2)  # type: ignore
-
+            prediction = self.engine.show(roi)
+            contoured = cv2.drawContours(img, big_contour, -1, (0, 255, 0), 2)  # type: ignore
+            cv2.putText(
+                contoured,
+                prediction,
+                (x + w // 2 - 40, y - 20),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 0, 0),
+            )
+            cv2.putText(contoured, recognizeType(prediction), (x + w // 2 - 50, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,0,0))
+ # type: ignore
         cv2.imshow("frame", contoured)
 
 
 torch.set_default_device("cpu")
 model = NeuralEngine()
 reader = ImageReader(model)
+a = cv2.imread("static/sample.jpg")
+# reader.process(cv2.imread("static/sample.jpg"))
 reader.show()
