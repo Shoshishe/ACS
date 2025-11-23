@@ -10,6 +10,12 @@ import torch.ao.quantization.quantize_fx as quantize_fx
 from torch.ao.quantization import QConfigMapping
 import torch.nn.functional as f
 import re
+from abc import ABC, abstractmethod
+from numpy.typing import NDArray
+from numpy import uint8
+from cv2_enumerate_cameras import enumerate_cameras
+import cv2_enumerate_cameras
+from cv2.videoio_registry import getBackendName
 
 IMG_HEIGHT = 32
 IMG_WIDTH = 128
@@ -20,7 +26,7 @@ regexTypes = [
     ("Modern car plate", re.compile(r"[a-zA-Z]\d{3}[a-zA-Z]{2}\d")),
     ("Electro car plate", re.compile(r"[a-zA-Z]{3}\d{4}")),
     ("Truck plate", re.compile(r"[a-zA-Z]{2}\d{5}")),
-    ("Electro truck plate",re.compile(r"[a-zA-Z]{3}\d{4}")),
+    ("Electro truck plate", re.compile(r"[a-zA-Z]{3}\d{4}")),
     ("Trailer number plates", re.compile(r"[a-zA-Z]\d{4}[a-zA-z]\d")),
 ]
 
@@ -113,7 +119,7 @@ class NeuralEngine:
 
         self.model = model_quantized
 
-    def show(self, img) -> str:
+    def analyze(self, img) -> tuple[str, float]:
         return self.decode(self.model(self.transform(img).unsqueeze(0)))  # type: ignore
 
     def decode(self, preds: torch.Tensor) -> tuple:
@@ -142,32 +148,107 @@ class NeuralEngine:
             avg_confidence = sum(confidences) / len(confidences)
         else:
             avg_confidence = 0.0
-        print(avg_confidence)
-        return final_text  # type: ignore
+        # print(avg_confidence)
+        return final_text, avg_confidence  # type: ignore
 
+
+class CameraCapture(ABC):
+    @abstractmethod
+    def capture_array(self) -> tuple[NDArray[uint8],bool]:
+        pass
+
+    @abstractmethod
+    def is_open(self) -> bool:
+        pass
+
+
+class PiCamera(CameraCapture):
+    def __init__(self):
+        self.cap = picamera2.Picamera2()
+        self.cap.start()
+
+    def is_open(self):
+        return self.cap.is_open
+
+    def capture_array(self) -> tuple[NDArray[uint8],bool]:
+         try:
+            return self.cap.capture_array(wait=False).get_result(), True
+         except (TimeoutError):
+            return cv2.imread("static/error.jpg"), False # type: ignore
+
+class Camera(CameraCapture):
+    def __init__(self):
+        self.is_gstreamer = False
+        self.reopen()
+    def is_open(self) -> bool:
+        if not self.is_gstreamer:
+            return self.cap.isOpened()   
+        else:
+            return self.cap.is_open 
+
+    def capture_array(self) -> tuple[NDArray[uint8], bool]:
+        if self.is_gstreamer:
+            try:
+             return self.cap.capture_array(wait=False).get_result(), True
+            except (TimeoutError):
+             return cv2.imread("static/error.jpg"),False
+        else:
+            ret, img = self.cap.read()    
+            if not ret:
+                return cv2.imread("static/error.jpg"),False
+            return img, True
+
+    def reopen(self):
+         for camera in enumerate_cameras():
+            if not "cfe" in camera.name:
+                self.cap = cv2.VideoCapture(camera.index)
+                if self.cap.isOpened():
+                    break
+            else:
+                 self.is_gstreamer=True
+                 self.cap = picamera2.Picamera2()
+                 self.cap.start()
+                 if self.cap.is_open:
+                     break
+                 
 
 class ImageReader:
     def __init__(self, engine: NeuralEngine):
         self.engine = engine
-        self.cap = picamera2.Picamera2()
-        self.cap.start()
+        self.cap = Camera()
+        self.wr_four = cv2.VideoWriter_fourcc(*"MJPG")
+        self.out = cv2.VideoWriter('out2.avi', self.wr_four, 20.0, (600, 400))
         if not self.cap.is_open:
             print("God, why")
             exit()
 
     def show(self):
-        while self.cap.is_open:
-            frame = self.cap.capture_array()
+        while True:
+            frame, ret = self.cap.capture_array()
+            if not ret:
+                cv2.imshow("error", frame)
+                self.cap.reopen()
+                if cv2.waitKey(1) == ord("q"):
+                 return
+                continue
             frame = cv2.resize(frame, (600, 400))
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             self.process(frame)
             if cv2.waitKey(1) == ord("q"):
                 return
-        return
-
+            
+    def adjust_gamma(self, image, gamma=1.5):
+     invGamma = 1.0 / gamma
+     table = np.array([((i / 255.0) ** invGamma) * 255
+                      for i in np.arange(0, 256)]).astype("uint8")
+     return cv2.LUT(image, table)
     def process(self, img):
         grayscaled = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        grayscaled = cv2.bilateralFilter(grayscaled, 11, 11, 17)
+        gray_gamma = self.adjust_gamma(grayscaled, gamma=1.5)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+        gray_clahe = clahe.apply(gray_gamma)
+
+        grayscaled = cv2.bilateralFilter(grayscaled, 11, 17, 17)
         edged = cv2.Canny(grayscaled, 20, 200)
         contours, _ = cv2.findContours(
             edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
@@ -180,7 +261,7 @@ class ImageReader:
             if len(approx) == 4:
                 x, y, w, h = cv2.boundingRect(approx)
                 aspect_ratio = w / h
-                if 4 <= aspect_ratio <= 6 and w > 50 and h > 10:
+                if 2.0 <= aspect_ratio <= 6.0 and w > 50 and h > 10:
                     matched_contours.append(c)
 
         roi = grayscaled
@@ -189,7 +270,7 @@ class ImageReader:
         if big_contour.any():
             x, y, w, h = cv2.boundingRect(big_contour)  # type: ignore
             roi = img[y : y + h, x : x + w]
-            prediction = self.engine.show(roi)
+            prediction, confidence = self.engine.analyze(roi)
             contoured = cv2.drawContours(img, big_contour, -1, (0, 255, 0), 2)  # type: ignore
             cv2.putText(
                 contoured,
@@ -199,14 +280,32 @@ class ImageReader:
                 0.5,
                 (255, 0, 0),
             )
-            cv2.putText(contoured, recognizeType(prediction), (x + w // 2 - 50, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,0,0))
- # type: ignore
+            cv2.putText(
+                contoured,
+                recognizeType(prediction),
+                (x + w // 2 - 50, y - 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 0, 0),
+            )
+            # type: ignore
+            if confidence < 0.6:
+                cv2.putText(
+                    contoured,
+                    "(Model is not confident enough)",
+                    (x + w // 2 - 50, y - 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 0, 0),
+                )
+        self.out.write(contoured)
         cv2.imshow("frame", contoured)
-
 
 torch.set_default_device("cpu")
 model = NeuralEngine()
 reader = ImageReader(model)
-a = cv2.imread("static/sample.jpg")
+# a = cv2.imread("static/sample.jpg")
 # reader.process(cv2.imread("static/sample.jpg"))
 reader.show()
+
+
