@@ -16,6 +16,7 @@ from numpy import uint8
 from cv2_enumerate_cameras import enumerate_cameras
 import cv2_enumerate_cameras
 from cv2.videoio_registry import getBackendName
+from ultralytics import Yolo
 
 IMG_HEIGHT = 32
 IMG_WIDTH = 128
@@ -120,7 +121,8 @@ class NeuralEngine:
         self.model = model_quantized
 
     def analyze(self, img) -> tuple[str, float]:
-        return self.decode(self.model(self.transform(img).unsqueeze(0)))  # type: ignore
+        # type: ignore
+        return self.decode(self.model(self.transform(img).unsqueeze(0)))
 
     def decode(self, preds: torch.Tensor) -> tuple:
         probs = f.softmax(preds, dim=2)
@@ -136,7 +138,8 @@ class NeuralEngine:
             char_idx = char_idx.item()
 
             if char_idx != 0 and char_idx != last_char_idx:
-                decoded_seq.append(self.int_to_char.get(char_idx, ""))  # type: ignore
+                decoded_seq.append(self.int_to_char.get(
+                    char_idx, ""))  # type: ignore
 
                 confidences.append(max_probs[i].item())
 
@@ -154,7 +157,7 @@ class NeuralEngine:
 
 class CameraCapture(ABC):
     @abstractmethod
-    def capture_array(self) -> tuple[NDArray[uint8],bool]:
+    def capture_array(self) -> tuple[NDArray[uint8], bool]:
         pass
 
     @abstractmethod
@@ -170,47 +173,83 @@ class PiCamera(CameraCapture):
     def is_open(self):
         return self.cap.is_open
 
-    def capture_array(self) -> tuple[NDArray[uint8],bool]:
-         try:
+    def capture_array(self) -> tuple[NDArray[uint8], bool]:
+        try:
             return self.cap.capture_array(wait=False).get_result(), True
-         except (TimeoutError):
-            return cv2.imread("static/error.jpg"), False # type: ignore
+        except (TimeoutError):
+            return cv2.imread("static/error.jpg"), False  # type: ignore
+
 
 class Camera(CameraCapture):
     def __init__(self):
         self.is_gstreamer = False
         self.reopen()
+
     def is_open(self) -> bool:
         if not self.is_gstreamer:
-            return self.cap.isOpened()   
+            return self.cap.isOpened()
         else:
-            return self.cap.is_open 
+            return self.cap.is_open
 
     def capture_array(self) -> tuple[NDArray[uint8], bool]:
         if self.is_gstreamer:
             try:
-             return self.cap.capture_array(wait=False).get_result(), True
+                return self.cap.capture_array(wait=False).get_result(), True
             except (TimeoutError):
-             return cv2.imread("static/error.jpg"),False
+                return cv2.imread("static/error.jpg"), False
         else:
-            ret, img = self.cap.read()    
+            ret, img = self.cap.read()
             if not ret:
-                return cv2.imread("static/error.jpg"),False
+                return cv2.imread("static/error.jpg"), False
             return img, True
 
     def reopen(self):
-         for camera in enumerate_cameras():
+        for camera in enumerate_cameras():
             if not "cfe" in camera.name:
                 self.cap = cv2.VideoCapture(camera.index)
                 if self.cap.isOpened():
                     break
             else:
-                 self.is_gstreamer=True
-                 self.cap = picamera2.Picamera2()
-                 self.cap.start()
-                 if self.cap.is_open:
-                     break
-                 
+                self.is_gstreamer = True
+                self.cap = picamera2.Picamera2()
+                self.cap.start()
+                if self.cap.is_open:
+                    break
+class YOLODetector:
+    """Обертка для модели детекции YOLO."""
+    def __init__(self, model_path: str, device: torch.device):
+        self.model = YOLO(model_path)
+        self.model.to(device)
+        self.device = device
+        print("✅ Детектор YOLO успешно загружен.")
+
+    def detect(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+        detections = self.model.predict(frame, verbose=False, device=self.device)
+        results = []
+        for det in detections[0].boxes.data:
+            x1, y1, x2, y2, conf, _ = det.cpu().numpy()
+            if conf >= 0.6:
+                results.append({ "bbox": [int(x1), int(y1), int(x2), int(y2)], "confidence": float(conf) })
+        return results
+        
+    def track(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+        detections = self.model.track(frame, persist=True, verbose=False, device=self.device)
+        results = []
+        if detections[0].boxes.id is None:
+            return results
+            
+        track_ids = detections[0].boxes.id.int().cpu().tolist()
+        boxes = detections[0].boxes.xyxy.cpu().numpy()
+        confs = detections[0].boxes.conf.cpu().numpy()
+
+        for box, track_id, conf in zip(boxes, track_ids, confs):
+             if conf >= 0.6:
+                results.append({
+                    "bbox": [int(box[0]), int(box[1]), int(box[2]), int(box[3])],
+                    "confidence": float(conf),
+                    "track_id": track_id
+                })
+        return results
 
 class ImageReader:
     def __init__(self, engine: NeuralEngine):
@@ -229,27 +268,38 @@ class ImageReader:
                 cv2.imshow("error", frame)
                 self.cap.reopen()
                 if cv2.waitKey(1) == ord("q"):
-                 return
+                    return
                 continue
             frame = cv2.resize(frame, (600, 400))
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             self.process(frame)
             if cv2.waitKey(1) == ord("q"):
                 return
-            
-    def adjust_gamma(self, image, gamma=1.5):
-     invGamma = 1.0 / gamma
-     table = np.array([((i / 255.0) ** invGamma) * 255
-                      for i in np.arange(0, 256)]).astype("uint8")
-     return cv2.LUT(image, table)
-    def process(self, img):
-        grayscaled = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        gray_gamma = self.adjust_gamma(grayscaled, gamma=1.5)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
-        gray_clahe = clahe.apply(gray_gamma)
 
-        grayscaled = cv2.bilateralFilter(grayscaled, 11, 17, 17)
-        edged = cv2.Canny(grayscaled, 20, 200)
+    def adjust_gamma(self, image, gamma=1.5):
+        invGamma = 1.0 / gamma
+        table = np.array([((i / 255.0) ** invGamma) * 255
+                         for i in np.arange(0, 256)]).astype("uint8")
+        return cv2.LUT(image, table)
+
+    def process(self, img):
+        # grayscaled = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        # gray_gamma = self.adjust_gamma(grayscaled, gamma=1.5)
+        # clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+        # gray_clahe = clahe.apply(gray_gamma)
+
+        # grayscaled = cv2.bilateralFilter(grayscaled, 11, 17, 17)
+        # edged = cv2.Canny(grayscaled, 20, 200)
+        # contours, _ = cv2.findContours(
+        #     edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
+        # )
+        grayscaled = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        grayscaled = cv2.equalizeHist(grayscaled)
+
+        # grayscaled = cv2.bilateralFilter(grayscaled, 11, 17, 17)
+        grayscaled = cv2.GaussianBlur(grayscaled, (3, 3), 0)
+
+        edged = cv2.Canny(grayscaled, 30, 150)
         contours, _ = cv2.findContours(
             edged.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE
         )
@@ -266,12 +316,14 @@ class ImageReader:
 
         roi = grayscaled
         contoured = img
-        big_contour = max(matched_contours, key=cv2.contourArea, default=np.array([]))
+        big_contour = max(matched_contours,
+                          key=cv2.contourArea, default=np.array([]))
         if big_contour.any():
             x, y, w, h = cv2.boundingRect(big_contour)  # type: ignore
-            roi = img[y : y + h, x : x + w]
+            roi = img[y: y + h, x: x + w]
             prediction, confidence = self.engine.analyze(roi)
-            contoured = cv2.drawContours(img, big_contour, -1, (0, 255, 0), 2)  # type: ignore
+            contoured = cv2.drawContours(
+                img, big_contour, -1, (0, 255, 0), 2)  # type: ignore
             cv2.putText(
                 contoured,
                 prediction,
@@ -301,11 +353,10 @@ class ImageReader:
         self.out.write(contoured)
         cv2.imshow("frame", contoured)
 
+
 torch.set_default_device("cpu")
 model = NeuralEngine()
 reader = ImageReader(model)
 # a = cv2.imread("static/sample.jpg")
-# reader.process(cv2.imread("static/sample.jpg"))
+reader.process(cv2.imread("static/sample.jpg"))
 reader.show()
-
-
