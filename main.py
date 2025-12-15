@@ -177,7 +177,7 @@ class PiCamera(CameraCapture):
         try:
             return self.cap.capture_array(wait=False).get_result(), True
         except (TimeoutError):
-            return cv2.imread("static/error.jpg"), False  # type: ignore
+            return cv2.imread("error.jpg"), False  # type: ignore
 
 
 class Camera(CameraCapture):
@@ -196,11 +196,11 @@ class Camera(CameraCapture):
             try:
                 return self.cap.capture_array(wait=False).get_result(), True
             except (TimeoutError):
-                return cv2.imread("static/error.jpg"), False
+                return cv2.imread("error.jpg"), False
         else:
             ret, img = self.cap.read()
             if not ret:
-                return cv2.imread("static/error.jpg"), False
+                return cv2.imread("error.jpg"), False
             return img, True
 
     def reopen(self):
@@ -215,41 +215,6 @@ class Camera(CameraCapture):
                 self.cap.start()
                 if self.cap.is_open:
                     break
-class YOLODetector:
-    """Обертка для модели детекции YOLO."""
-    def __init__(self, model_path: str, device: torch.device):
-        self.model = YOLO(model_path)
-        self.model.to(device)
-        self.device = device
-        print("✅ Детектор YOLO успешно загружен.")
-
-    def detect(self, frame: np.ndarray) -> List[Dict[str, Any]]:
-        detections = self.model.predict(frame, verbose=False, device=self.device)
-        results = []
-        for det in detections[0].boxes.data:
-            x1, y1, x2, y2, conf, _ = det.cpu().numpy()
-            if conf >= 0.6:
-                results.append({ "bbox": [int(x1), int(y1), int(x2), int(y2)], "confidence": float(conf) })
-        return results
-        
-    def track(self, frame: np.ndarray) -> List[Dict[str, Any]]:
-        detections = self.model.track(frame, persist=True, verbose=False, device=self.device)
-        results = []
-        if detections[0].boxes.id is None:
-            return results
-            
-        track_ids = detections[0].boxes.id.int().cpu().tolist()
-        boxes = detections[0].boxes.xyxy.cpu().numpy()
-        confs = detections[0].boxes.conf.cpu().numpy()
-
-        for box, track_id, conf in zip(boxes, track_ids, confs):
-             if conf >= 0.6:
-                results.append({
-                    "bbox": [int(box[0]), int(box[1]), int(box[2]), int(box[3])],
-                    "confidence": float(conf),
-                    "track_id": track_id
-                })
-        return results
 
 class ImageReader:
     def __init__(self, engine: NeuralEngine):
@@ -358,5 +323,5 @@ torch.set_default_device("cpu")
 model = NeuralEngine()
 reader = ImageReader(model)
 # a = cv2.imread("static/sample.jpg")
-reader.process(cv2.imread("static/sample.jpg"))
+# reader.process(cv2.imread("static/sample.jpg"))
 reader.show()
